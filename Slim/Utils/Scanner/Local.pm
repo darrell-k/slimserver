@@ -308,8 +308,8 @@ sub rescan {
 			SELECT COUNT(*) FROM ( $changedOnlySQL ) AS t1
 		} ) if !(main::SCANNER && $main::wipe);
 
-		# if we've got changed tracks, add a table of albums being changed
-		if ( $changedOnlyCount ) {
+		# if we've got changed and/or deleted tracks, add a table of albums being changed
+		if ( $changedOnlyCount || $inDBOnlyCount ) {
 			$log->error("Build temporary table for changed albums") unless main::SCANNER && $main::progress;
 			$dbh->do('DROP TABLE IF EXISTS changed_albums');
 			$dbh->do("CREATE $createTemporary TABLE changed_albums (album INTEGER PRIMARY KEY UNIQUE)");
@@ -318,6 +318,16 @@ sub rescan {
 					SELECT DISTINCT(tracks.album) AS album
 					FROM   changed
 					JOIN   tracks ON changed.url = tracks.url
+					UNION
+					SELECT DISTINCT(tracks.album) AS album
+					FROM   dbonly
+					JOIN   tracks ON dbonly.url = tracks.url
+			} );
+
+			# reset compilation flag for changed and deleted albums to force re-evaluation
+			$dbh->do( qq{
+				UPDATE albums SET compilation = NULL
+				WHERE albums.id IN (SELECT album FROM changed_albums)
 			} );
 		}
 
@@ -331,7 +341,7 @@ sub rescan {
 		$class->updateTracks($dbh, \$changes, $paths, $next, $changedOnlyCount, $changedOnlySQL, $args);
 
 		# Completely rebuild contributor_album for all changed albums...
-		if ( $changedOnlyCount ) {
+		if ( $changedOnlyCount || $inDBOnlyCount ) {
 			# ... first, now that tracks has been updated, add albums referenced now which weren't referenced before (in case the user has moved a track to a different album)
 			$log->error("Adding to temporary table for changed albums") unless main::SCANNER && $main::progress;
 			$dbh->do( qq{
@@ -742,18 +752,6 @@ sub deleted {
 
 
 				if ( $album ) {
-					# Reset compilation status as it may have changed from VA -> non-VA
-					# due to this track being deleted.  Also checks in_storage in case
-					# the album was deleted by the $album->rescan.
-					if ( $album->in_storage && $album->compilation ) {
-						$album->compilation(undef);
-						$album->update;
-
-						# Re-check VA status for the album,
-						# this will also save the album
-						Slim::Schema->mergeSingleVAAlbum( $album->id );
-					}
-
 					# Tell Album to rescan, by looking for remaining tracks in album.  If none, remove album.
 					Slim::Schema::Album->rescan( $album->id );
 				}
@@ -1090,16 +1088,6 @@ sub changed {
 				if ( $album->artwork ne $coverid ) {
 					$album->artwork($coverid);
 				}
-			}
-
-			# Reset compilation status as it may have changed
-			if ( $album ) {
-				# XXX no longer works after album code ported to native DBI
-				$album->compilation(undef);
-				$album->update;
-
-				# Auto-rescan mode, immediately merge VA
-				Slim::Schema->mergeSingleVAAlbum( $album->id );
 			}
 
 			# remove album if we've removed its last track

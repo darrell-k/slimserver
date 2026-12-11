@@ -71,6 +71,8 @@ sub startScan {
 		$changes += $c;
 	}
 
+	Slim::Schema->finalUpdates();
+
 	$class->stillScanning(0);
 
 	Slim::Music::Import->endImporter($class);

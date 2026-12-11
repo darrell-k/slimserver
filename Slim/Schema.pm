@@ -1017,7 +1017,6 @@ sub _createOrUpdateAlbum {
 				title       => $noAlbum,
 				titlesort   => $sortkey,
 				titlesearch => Slim::Utils::Text::ignoreCase($noAlbum, 1),
-				compilation => 0, # Will be set to 1 below, if needed
 				year        => 0,
 				contributor => $vaObjId || $self->variousArtistsObject->id,
 				release_type=> 'ALBUM',
@@ -1026,19 +1025,6 @@ sub _createOrUpdateAlbum {
 			$_unknownAlbumId = $self->_insertHash( albums => $albumHash );
 
 			main::DEBUGLOG && $isDebug && $log->debug(sprintf("-- Created NO ALBUM as id: [%d]", $_unknownAlbumId));
-		}
-		else {
-			# Bug 17370, detect if No Album is a "compilation" (more than 1 artist with No Album)
-			# We have to check the other tracks already on this album, and if the artists differ
-			# from the current track's artists, we have a compilation
-			my $is_comp = $self->mergeSingleVAAlbum( $_unknownAlbumId, 1 );
-
-			if ( $is_comp ) {
-				$self->_updateHash( albums => {
-					id          => $_unknownAlbumId,
-					compilation => 1,
-				}, 'id' );
-			}
 		}
 
 		main::DEBUGLOG && $isDebug && $log->debug("-- Track has no album");
@@ -1397,29 +1383,6 @@ sub _createOrUpdateAlbum {
 		while (my ($tag, $value) = each %{$albumHash}) {
 			$log->debug("--- $tag : $value") if defined $value;
 		}
-	}
-
-	# Detect if this album is a compilation when an explicit compilation tag is not available
-	# This takes the place of the old mergeVariousArtists method
-	if ( !defined $isCompilation && $albumHash->{id} ) {
-		# We have to check the other tracks already on this album, and if the artists differ
-		# from the current track's artists, we have a compilation
-		my $is_comp = $self->mergeSingleVAAlbum( $albumHash->{id}, 1 );
-
-		if ( $is_comp ) {
-			$albumHash->{compilation} = 1;
-			$albumHash->{contributor} = $vaObjId || $self->variousArtistsObject->id;
-
-			main::DEBUGLOG && $isDebug && $log->debug( "Is a Comp : " . $albumHash->{title} );
-		}
-		else {
-			$albumHash->{compilation} = 0;
-
-			main::DEBUGLOG && $isDebug && $log->debug( "Not a Comp : " . $albumHash->{title} );
-		}
-	}
-	else {
-		$albumHash->{compilation} ||= 0;
 	}
 
 	# Bug: 3911 - don't add years for tracks without albums.
@@ -2201,102 +2164,6 @@ sub totalTime {
 	}
 
 	return $totalCache->{totalTime};
-}
-
-=head2 mergeSingleVAAlbum($albumid)
-
-Merge a single VA album
-
-=cut
-
-sub mergeSingleVAAlbum {
-	my ( $class, $albumid, $returnIsComp ) = @_;
-
-	my $importlog = main::INFOLOG ? logger('scan.import') : undef;
-	my $isInfo    = main::INFOLOG && $importlog->is_info;
-
-	my $dbh  = $class->dbh;
-	my ($is_comp, $is_comp_db);
-
-	# if album already is flagged as a compilation, we don't need to continue the evaluation
-	if ($returnIsComp) {
-		my $iscomp_sth = $dbh->prepare_cached( qq{
-			SELECT compilation
-			FROM   albums
-			WHERE  id = ?
-		} );
-
-		$iscomp_sth->execute($albumid);
-		($is_comp_db) = $iscomp_sth->fetchrow_array;
-		$iscomp_sth->finish;
-
-		return 1 if $is_comp_db;
-	}
-
-	my $role = Slim::Schema::Contributor->typeToRole('ARTIST');
-
-	my $track_contribs_sth = $dbh->prepare_cached( qq{
-		SELECT contributor, track
-		FROM   contributor_track
-		WHERE  track IN (
-			SELECT id
-			FROM tracks
-			WHERE album = ?
-		)
-		AND	  role = ?
-		ORDER BY contributor, track
-	} );
-
-	# Check track contributors to see if all tracks have the same contributors
-	my ($contributor, $trackid);
-	my %track_contribs;
-
-	$track_contribs_sth->execute( $albumid, $role );
-	$track_contribs_sth->bind_columns( \$contributor, \$trackid );
-
-	while ( $track_contribs_sth->fetch ) {
-		$track_contribs{ $contributor } .= $trackid . ':';
-	}
-
-	my $track_list;
-	for my $tracks ( values %track_contribs ) {
-		if ( $track_list && $track_list ne $tracks ) {
-			# contributors differ for some tracks, it's a compilation
-			$is_comp = 1;
-			last;
-		}
-		$track_list = $tracks;
-	}
-
-	if ( $returnIsComp ) {
-		# Optimization used to avoid extra query when updating an album entry
-		return $is_comp;
-	}
-
-	if ( $is_comp ) {
-		my $comp_sth = $dbh->prepare_cached( qq{
-			UPDATE albums
-			SET    compilation = 1, contributor = ?
-			WHERE  id = ?
-		} );
-
-		# Flag as a compilation, set primary contrib to Various Artists
-		$comp_sth->execute( $vaObjId || $class->variousArtistsObject->id, $albumid );
-	}
-	# only update if the flag is not set yet
-	elsif (!defined $is_comp_db) {
-		my $not_comp_sth = $dbh->prepare_cached( qq{
-			UPDATE albums
-			SET    compilation = 0
-			WHERE  id = ?
-		} );
-
-		# Cache that the album is not a compilation so it's not constantly
-		# checked during every mergeVA phase.  Scanner::Local will reset
-		# compilation to undef when a new/deleted/changed track requires
-		# a re-check of VA status
-		$not_comp_sth->execute($albumid);
-	}
 }
 
 =head2 wipeCaches()
@@ -3386,6 +3253,43 @@ sub _workRequired {
 	return $prefs->get('worksScan') == SCAN_WORKS_FOR_MY_CLASSICAL_GENRES
 		? Slim::Schema::Genre->isMyClassicalGenre($genres)
 		: $prefs->get('worksScan');
+}
+
+sub finalUpdates {
+	my $self = shift;
+
+	my $dbh = $self->dbh;
+	my $vaID = $self->variousArtistsObject->id;
+
+	# Assign compilation flag for all changed albums
+	$dbh->do( qq{
+		UPDATE albums SET compilation = 1, contributor = $vaID
+		WHERE compilation IS NULL
+		-- no album artist on any track
+		AND NOT EXISTS (
+		     SELECT 1 FROM contributor_album
+		     WHERE contributor_album.album = albums.id AND contributor_album.role = 5
+		)
+		-- an artist or trackartist not appearing on all tracks
+		AND EXISTS (
+		     SELECT 1 FROM tracks JOIN contributor_track ON contributor_track.track = tracks.id
+		     WHERE tracks.album = albums.id AND contributor_track.role IN (1,6)
+		     GROUP BY contributor_track.contributor
+		     HAVING COUNT(DISTINCT tracks.id) < (SELECT COUNT(*) FROM tracks t2 WHERE t2.album = albums.id)
+		)
+	} );
+
+	# if the compilation flag is still NULL, it's not a compilation
+	$dbh->do( qq{
+		UPDATE albums SET compilation = 0,
+		contributor =
+		CASE WHEN contributor = (SELECT id FROM contributors WHERE name = "Various Artists")
+			THEN (SELECT contributor FROM contributor_album WHERE contributor_album.album = albums.id AND contributor_album.role IN (1,5) ORDER BY contributor_album.role DESC LIMIT 1)
+			ELSE contributor
+		END
+		WHERE compilation IS NULL
+	} );
+
 }
 
 =head1 SEE ALSO
