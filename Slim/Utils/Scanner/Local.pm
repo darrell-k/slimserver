@@ -382,6 +382,7 @@ sub rescan {
 
 				# No more paths to scan, notify API handlers and send a rescan done event
 				else {
+					Slim::Schema->finalUpdates();
 					markDone( undef, undef, $changes, $args );
 				}
 			}
@@ -390,8 +391,13 @@ sub rescan {
 
 	# Continue scanning if we had more paths
 	if ( $args->{no_async} ) {
-		if ( @{$paths} && !Slim::Music::Import->hasAborted() ) {
-			$changes += $class->rescan( $paths, $args );
+		if ( !Slim::Music::Import->hasAborted() ) {
+			if ( @{$paths} ) {
+				$changes += $class->rescan( $paths, $args );
+			}
+			else {
+				Slim::Schema->finalUpdates();
+			}
 		}
 
 		if ( !main::SCANNER ) {
@@ -405,6 +411,7 @@ sub rescan {
 		return $changes;
 	}
 
+	Slim::Schema->finalUpdates();
 	return;
 }
 

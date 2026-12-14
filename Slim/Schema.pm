@@ -1270,7 +1270,7 @@ sub _createOrUpdateAlbum {
 	$albumHash->{titlesearch} = Slim::Utils::Text::ignoreCase($title, 1);
 
 	# Bug 2393 - was fixed here (now obsolete due to further code rework)
-	$albumHash->{compilation} = $isCompilation;
+	$albumHash->{compilation} = undef;
 
 	# let's not mess with compilation - we've already got our logic, and it's messy enough!
 	my ($releaseType) = grep { lc($_) ne 'compilation' } Slim::Music::Info::splitTag($attributes->{RELEASETYPE});
@@ -1285,11 +1285,6 @@ sub _createOrUpdateAlbum {
 	}
 	elsif ( defined $contributorId ) {
 		$albumHash->{contributor} = $contributorId;
-
-		# Set compilation to 1 if the primary contributor is VA
-		if ( $contributorId == $vaObjId ) {
-			$albumHash->{compilation} = 1;
-		}
 	}
 
 	$albumHash->{musicbrainz_id} = $attributes->{MUSICBRAINZ_ALBUM_ID};
@@ -3266,11 +3261,12 @@ sub finalUpdates {
 
 	my $dbh = $self->dbh;
 	my $vaID = $self->variousArtistsObject->id;
+	my $noAlbum = string('NO_ALBUM');
 
 	# Assign compilation flag for all changed albums
-	$dbh->do( qq{
-		UPDATE albums SET compilation = 1, contributor = $vaID
-		WHERE compilation IS NULL
+	my $sth = $dbh->prepare( qq{
+		UPDATE albums SET compilation = 1, contributor = ?
+		WHERE title <> ? AND compilation IS NULL
 		-- no album artist on any track
 		AND NOT EXISTS (
 		     SELECT 1 FROM contributor_album
@@ -3284,17 +3280,26 @@ sub finalUpdates {
 		     HAVING COUNT(DISTINCT tracks.id) < (SELECT COUNT(*) FROM tracks t2 WHERE t2.album = albums.id)
 		)
 	} );
+	$sth->execute($vaID, $noAlbum);
+	$sth = $dbh->prepare( qq{
+		UPDATE albums SET compilation = 1, contributor = ?
+		WHERE title = ? AND compilation IS NULL
+		AND (SELECT COUNT(DISTINCT contributor) from contributor_album where albums.id = contributor_album.album AND contributor_album.role IN (1,5)) <> 1
+	} );
+	$sth->execute($vaID, $noAlbum);
+
 
 	# if the compilation flag is still NULL, it's not a compilation
-	$dbh->do( qq{
+	$sth = $dbh->prepare( qq{
 		UPDATE albums SET compilation = 0,
 		contributor =
-		CASE WHEN contributor = (SELECT id FROM contributors WHERE name = "Various Artists")
+		CASE WHEN contributor = ?
 			THEN (SELECT contributor FROM contributor_album WHERE contributor_album.album = albums.id AND contributor_album.role IN (1,5) ORDER BY contributor_album.role DESC LIMIT 1)
 			ELSE contributor
 		END
 		WHERE compilation IS NULL
 	} );
+	$sth->execute($vaID);
 
 }
 
